@@ -1,111 +1,112 @@
-import os
-import subprocess
-import json
-from dotenv import load_dotenv
-from datetime import datetime, timedelta
+"""Busca dispensas abertas em SP no PNCP e grava os itens de alimentação."""
+import time
+from datetime import date, timedelta
+import requests
+from src import database, score
+from src.config import BASE_URL, TIMEOUT, TENTATIVAS, ESPERA
+from src.filtro import palavra_encontrada
 
-load_dotenv()
+URL_ITENS = "https://www.pncp.gov.br/pncp-api/v1/orgaos/{}/compras/{}/{}/itens"
+MAX_FALHAS_SEGUIDAS = 5
 
-BASE_URL = os.getenv("PNCP_BASE_URL")
-PALAVRAS_CHAVE_STR = os.getenv("PALAVRAS_CHAVE", "")
-PALAVRAS_CHAVE = [p.strip().lower() for p in PALAVRAS_CHAVE_STR.split(",") if p.strip()]
 
-def buscar_dados_pncp(endpoint: str, params: dict = None) -> dict:
-    url = f"{BASE_URL}{endpoint}"
-    
-    if params:
-        query_string = "&".join([f"{k}={v}" for k, v in params.items()])
-        full_url = f"{url}?{query_string}"
-    else:
-        full_url = url
-
-    curl_command = [
-        "curl", "-s", "-f", 
-        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "-H", "Accept: application/json",
-        "--compressed",
-        full_url
-    ]
-    
-    try:
-        result = subprocess.run(curl_command, capture_output=True, text=True, timeout=120)
-        
-        if result.returncode == 0:
-            try:
-                return json.loads(result.stdout)
-            except json.JSONDecodeError:
-                raise Exception("Resposta inválida do servidor (não é JSON)")
-        else:
-            raise Exception(f"Falha na requisição (Código: {result.returncode})")
-            
-    except subprocess.TimeoutExpired:
-        raise Exception("Timeout: O governo demorou mais de 120s.")
-    except Exception as e:
-        raise e
-
-def item_corresponde_filtro(item: dict) -> bool:
-    # 1. FILTRO INFALÍVEL DE SÃO PAULO: Código IBGE de SP sempre começa com "35"
-    codigo_ibge = ""
-    
-    # Tenta pegar o IBGE da unidade do órgão
-    if item.get("unidadeOrgao") and item["unidadeOrgao"].get("codigoIbge"):
-        codigo_ibge = str(item["unidadeOrgao"]["codigoIbge"])
-    # Se não achar, tenta pegar do endereço do órgão entidade
-    elif item.get("orgaoEntidade") and item["orgaoEntidade"].get("endereco") and item["orgaoEntidade"]["endereco"].get("codigoIbge"):
-        codigo_ibge = str(item["orgaoEntidade"]["endereco"]["codigoIbge"])
-        
-    # Se o código não começar com "35", NÃO É SÃO PAULO. Descarta.
-    if not codigo_ibge.startswith("35"):
-        return False
-
-    # 2. FILTRO DE PALAVRAS-CHAVE
-    texto_json = json.dumps(item).lower()
-    for palavra in PALAVRAS_CHAVE:
-        if palavra.lower() in texto_json:
-            return True
-            
-    return False
-
-def coletar_ultimos_itens() -> list:
-    hoje = datetime.now()
-    dias_atras = hoje - timedelta(days=3)
-    
-    data_final = hoje.strftime("%Y%m%d")
-    data_inicial = dias_atras.strftime("%Y%m%d")
-    
-    endpoint = "/contratacoes/publicacao"
-    todos_os_itens_brutos = []
-    
-    # VARREDURA POR PAGINAÇÃO: Varre as 5 primeiras páginas (5 x 50 = 250 itens)
-    # Isso garante que pegamos as licitações de SP mesmo que não estejam na página 1
-    for pagina_atual in range(1, 6):
-        params = {
-            "dataInicial": data_inicial,
-            "dataFinal": data_final,
-            "codigoModalidadeContratacao": 8,
-            "pagina": pagina_atual,
-            "tamanhoPagina": 50  # 50 é o tamanho seguro e recomendado pela API
-        }
-        
+def requisitar(url, params=None):
+    """GET com novas tentativas em falha de conexão, erro 429 ou 5xx."""
+    espera = ESPERA
+    for tentativa in range(1, TENTATIVAS + 1):
         try:
-            print(f"⏳ Buscando página {pagina_atual}...")
-            dados = buscar_dados_pncp(endpoint, params)
-            itens_da_pagina = dados.get("data", [])
-            
-            todos_os_itens_brutos.extend(itens_da_pagina)
-            
-            # Se a página vier vazia, significa que acabaram os dados. Paramos o loop.
-            if not itens_da_pagina:
-                break
-                
-        except Exception as e:
-            print(f"⚠️ Erro ao buscar página {pagina_atual}: {e}")
-            break # Interrompe a busca se o governo começar a dar erro
-            
-    print(f"   Recebidos {len(todos_os_itens_brutos)} itens brutos da API (somando páginas).")
-    
-    # Aplica o filtro infalível (IBGE 35 + Palavras-chave)
-    itens_filtrados = [item for item in todos_os_itens_brutos if item_corresponde_filtro(item)]
-    print(f"   Após filtro (SP + Palavras): {len(itens_filtrados)} itens encontrados.")
-    
-    return itens_filtrados
+            r = requests.get(url, params=params, timeout=TIMEOUT)
+            if r.status_code != 429 and r.status_code < 500:
+                r.raise_for_status()
+                return r
+            if tentativa == TENTATIVAS:
+                r.raise_for_status()
+            pedido = r.headers.get("Retry-After", "")
+            pausa = int(pedido) if pedido.isdigit() else espera
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if tentativa == TENTATIVAS:
+                raise
+            pausa = espera
+        print(f"  PNCP instável. Nova tentativa em {pausa}s...")
+        time.sleep(pausa)
+        espera = min(espera * 2, 120)
+
+
+def buscar_dispensas():
+    """Todas as páginas de dispensas de SP com prazo aberto nos próximos 30 dias."""
+    contratacoes, pagina = [], 1
+    while True:
+        r = requisitar(f"{BASE_URL}/v1/contratacoes/proposta", {
+            "dataFinal": (date.today() + timedelta(days=30)).strftime("%Y%m%d"),
+            "codigoModalidadeContratacao": 8, "uf": "SP",
+            "pagina": pagina, "tamanhoPagina": 50})
+        if r.status_code == 204:
+            return contratacoes
+        dados = r.json()
+        contratacoes += dados["data"]
+        print(f"Página {pagina} de {dados['totalPaginas']} lida.")
+        if pagina >= dados["totalPaginas"]:
+            return contratacoes
+        pagina += 1
+        time.sleep(1.5)
+
+
+def buscar_itens(cnpj, ano, seq):
+    """Todos os itens (a API entrega só 10 se não pedirmos a paginação)."""
+    itens, vistos = [], set()
+    for pagina in range(1, 21):
+        time.sleep(0.4)
+        lote = requisitar(URL_ITENS.format(cnpj, ano, seq),
+                          {"pagina": pagina, "tamanhoPagina": 100}).json()
+        novos = [i for i in lote if i["numeroItem"] not in vistos]
+        vistos.update(i["numeroItem"] for i in novos)
+        itens += novos
+        if not novos or len(lote) < 100:
+            break
+    return itens
+
+
+def montar_itens(contratacao, itens):
+    bons = [i for i in itens if palavra_encontrada(i.get("descricao"))]
+    valor = sum(i.get("valorTotal") or 0 for i in bons)
+    # valor 0 = orçamento sigiloso: não descarta
+    if not bons or 0 < valor < score.PISO_VALOR:
+        return []
+    municipio = contratacao["unidadeOrgao"]["municipioNome"]
+    prazo = contratacao["dataEncerramentoProposta"]
+    resultado = score.calcular(len(itens), len(bons), prazo, municipio, valor)
+    if resultado is None:
+        return []
+    org = contratacao["orgaoEntidade"]
+    link = (f"https://www.pncp.gov.br/app/editais/{org['cnpj']}/"
+            f"{contratacao['anoCompra']}/{contratacao['sequencialCompra']}")
+    return [{
+        "numero_controle": contratacao["numeroControlePNCP"], "numero_item": i["numeroItem"],
+        "orgao": org["razaoSocial"], "municipio": municipio, "descricao": i["descricao"],
+        "quantidade": i.get("quantidade"), "valor_total": i.get("valorTotal"),
+        "prazo": prazo, "link": link, "score": resultado[0], "classificacao": resultado[1],
+    } for i in bons]
+
+
+def coletar():
+    """Devolve uma lista de problemas (vazia se correu tudo bem)."""
+    contratacoes = buscar_dispensas()
+    novos = erros = seguidas = 0
+    for n, c in enumerate(contratacoes, 1):
+        if n % 25 == 0:
+            print(f"... {n} de {len(contratacoes)}")
+        numero = c["numeroControlePNCP"]
+        if not c.get("dataEncerramentoProposta") or database.ja_analisada(numero):
+            continue
+        try:
+            itens = buscar_itens(c["orgaoEntidade"]["cnpj"], c["anoCompra"], c["sequencialCompra"])
+        except (requests.exceptions.RequestException, ValueError):
+            erros += 1
+            seguidas += 1
+            if seguidas >= MAX_FALHAS_SEGUIDAS:
+                return ["Coleta interrompida: serviço de itens do PNCP parece fora do ar."]
+            continue  # não marca como analisada: tenta na próxima rodada
+        seguidas = 0
+        novos += database.salvar_contratacao(numero, montar_itens(c, itens))
+    print(f"Contratações: {len(contratacoes)} | itens novos: {novos} | erros: {erros}")
+    return []
