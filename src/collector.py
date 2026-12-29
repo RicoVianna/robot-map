@@ -1,76 +1,111 @@
 import os
-import requests
-from tenacity import retry, stop_after_attempt, wait_fixed
+import subprocess
+import json
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
 
-# Carrega as variáveis do .env
 load_dotenv()
 
 BASE_URL = os.getenv("PNCP_BASE_URL")
-TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", 30))
-MAX_RETRIES = int(os.getenv("MAX_RETRIES", 3))
-RETRY_DELAY = int(os.getenv("RETRY_DELAY", 5))
-
-# Carrega e prepara as palavras-chave (transforma em lista minúscula)
 PALAVRAS_CHAVE_STR = os.getenv("PALAVRAS_CHAVE", "")
 PALAVRAS_CHAVE = [p.strip().lower() for p in PALAVRAS_CHAVE_STR.split(",") if p.strip()]
 
-@retry(stop=stop_after_attempt(MAX_RETRIES), wait=wait_fixed(RETRY_DELAY))
 def buscar_dados_pncp(endpoint: str, params: dict = None) -> dict:
-    """
-    Faz uma requisição GET para a API do PNCP com retry automático.
-    """
     url = f"{BASE_URL}{endpoint}"
-    print(f"🔍 Buscando dados em: {url}")
     
-    response = requests.get(url, params=params, timeout=TIMEOUT)
-    response.raise_for_status()  # Lança exceção se não for 200 OK
+    if params:
+        query_string = "&".join([f"{k}={v}" for k, v in params.items()])
+        full_url = f"{url}?{query_string}"
+    else:
+        full_url = url
+
+    curl_command = [
+        "curl", "-s", "-f", 
+        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "-H", "Accept: application/json",
+        "--compressed",
+        full_url
+    ]
     
-    return response.json()
+    try:
+        result = subprocess.run(curl_command, capture_output=True, text=True, timeout=120)
+        
+        if result.returncode == 0:
+            try:
+                return json.loads(result.stdout)
+            except json.JSONDecodeError:
+                raise Exception("Resposta inválida do servidor (não é JSON)")
+        else:
+            raise Exception(f"Falha na requisição (Código: {result.returncode})")
+            
+    except subprocess.TimeoutExpired:
+        raise Exception("Timeout: O governo demorou mais de 120s.")
+    except Exception as e:
+        raise e
 
 def item_corresponde_filtro(item: dict) -> bool:
-    """
-    Verifica se o item contém pelo menos uma das palavras-chave.
-    Converte todo o conteúdo do item para texto minúsculo para a busca.
-    """
-    # Transforma o dicionário inteiro em uma string minúscula
-    texto_item = str(item).lower()
+    # 1. FILTRO INFALÍVEL DE SÃO PAULO: Código IBGE de SP sempre começa com "35"
+    codigo_ibge = ""
     
+    # Tenta pegar o IBGE da unidade do órgão
+    if item.get("unidadeOrgao") and item["unidadeOrgao"].get("codigoIbge"):
+        codigo_ibge = str(item["unidadeOrgao"]["codigoIbge"])
+    # Se não achar, tenta pegar do endereço do órgão entidade
+    elif item.get("orgaoEntidade") and item["orgaoEntidade"].get("endereco") and item["orgaoEntidade"]["endereco"].get("codigoIbge"):
+        codigo_ibge = str(item["orgaoEntidade"]["endereco"]["codigoIbge"])
+        
+    # Se o código não começar com "35", NÃO É SÃO PAULO. Descarta.
+    if not codigo_ibge.startswith("35"):
+        return False
+
+    # 2. FILTRO DE PALAVRAS-CHAVE
+    texto_json = json.dumps(item).lower()
     for palavra in PALAVRAS_CHAVE:
-        if palavra.lower() in texto_item:
+        if palavra.lower() in texto_json:
             return True
+            
     return False
 
 def coletar_ultimos_itens() -> list:
-    """
-    Coleta os últimos contratos publicados na API do PNCP e aplica o filtro.
-    """
-    # Calcula datas dos últimos 2 dias no formato AAAAMMDD
     hoje = datetime.now()
-    ontem = hoje - timedelta(days=1)
+    dias_atras = hoje - timedelta(days=3)
     
     data_final = hoje.strftime("%Y%m%d")
-    data_inicial = ontem.strftime("%Y%m%d")
+    data_inicial = dias_atras.strftime("%Y%m%d")
     
-    endpoint = "/contratos"
-    params = {
-        "dataInicial": data_inicial,
-        "dataFinal": data_final,
-        "pagina": 1,
-        "tamanhoPagina": 50  # Aumentei para 50 para ter mais itens para filtrar
-    }
+    endpoint = "/contratacoes/publicacao"
+    todos_os_itens_brutos = []
     
-    try:
-        dados = buscar_dados_pncp(endpoint, params)
-        itens_brutos = dados.get("data", []) 
-        print(f"   Recebidos {len(itens_brutos)} itens brutos da API.")
+    # VARREDURA POR PAGINAÇÃO: Varre as 5 primeiras páginas (5 x 50 = 250 itens)
+    # Isso garante que pegamos as licitações de SP mesmo que não estejam na página 1
+    for pagina_atual in range(1, 6):
+        params = {
+            "dataInicial": data_inicial,
+            "dataFinal": data_final,
+            "codigoModalidadeContratacao": 8,
+            "pagina": pagina_atual,
+            "tamanhoPagina": 50  # 50 é o tamanho seguro e recomendado pela API
+        }
         
-        # Aplica o filtro de palavras-chave
-        itens_filtrados = [item for item in itens_brutos if item_corresponde_filtro(item)]
-        print(f"   Após filtro de palavras-chave: {len(itens_filtrados)} itens encontrados.")
-        
-        return itens_filtrados
-    except Exception as e:
-        print(f"❌ Erro ao coletar dados do PNCP: {e}")
-        return []
+        try:
+            print(f"⏳ Buscando página {pagina_atual}...")
+            dados = buscar_dados_pncp(endpoint, params)
+            itens_da_pagina = dados.get("data", [])
+            
+            todos_os_itens_brutos.extend(itens_da_pagina)
+            
+            # Se a página vier vazia, significa que acabaram os dados. Paramos o loop.
+            if not itens_da_pagina:
+                break
+                
+        except Exception as e:
+            print(f"⚠️ Erro ao buscar página {pagina_atual}: {e}")
+            break # Interrompe a busca se o governo começar a dar erro
+            
+    print(f"   Recebidos {len(todos_os_itens_brutos)} itens brutos da API (somando páginas).")
+    
+    # Aplica o filtro infalível (IBGE 35 + Palavras-chave)
+    itens_filtrados = [item for item in todos_os_itens_brutos if item_corresponde_filtro(item)]
+    print(f"   Após filtro (SP + Palavras): {len(itens_filtrados)} itens encontrados.")
+    
+    return itens_filtrados
